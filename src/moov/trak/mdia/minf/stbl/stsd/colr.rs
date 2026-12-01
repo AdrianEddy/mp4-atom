@@ -54,7 +54,9 @@ impl Atom for Colr {
                 let colour_primaries = u16::decode(buf)?;
                 let transfer_characteristics = u16::decode(buf)?;
                 let matrix_coefficients = u16::decode(buf)?;
-                let full_range_flag = u8::decode(buf)? == 0x80;
+                // `full_range_flag` is the byte's top bit; its 7 low bits are
+                // reserved (ISO/IEC 14496-12 §12.1.5).
+                let full_range_flag = (u8::decode(buf)? & 0x80) != 0;
                 Ok(Colr::Nclx {
                     colour_primaries,
                     transfer_characteristics,

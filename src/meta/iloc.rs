@@ -33,79 +33,136 @@ pub struct Iloc {
     pub item_locations: Vec<ItemLocation>,
 }
 
+/// The width of one of the box's variable-width fields, from its 4-bit size:
+/// 0, 4 or 8 bytes (ISO/IEC 14496-12 §8.11.3.3). A field of width 0 is absent
+/// and reads as 0. Widths order from narrowest to widest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum FieldSize {
+    Absent,
+    U32,
+    U64,
+}
+
+impl FieldSize {
+    fn new(nibble: u8) -> Result<Self> {
+        match nibble {
+            0 => Ok(Self::Absent),
+            4 => Ok(Self::U32),
+            8 => Ok(Self::U64),
+            _ => Err(Error::Reserved),
+        }
+    }
+
+    /// The narrowest width that holds every value up to `max`.
+    fn for_max(max: u64) -> Self {
+        match u32::try_from(max) {
+            Ok(0) => Self::Absent,
+            Ok(_) => Self::U32,
+            Err(_) => Self::U64,
+        }
+    }
+
+    fn len(self) -> usize {
+        match self {
+            Self::Absent => 0,
+            Self::U32 => 4,
+            Self::U64 => 8,
+        }
+    }
+
+    fn decode<B: Buf>(self, buf: &mut B) -> Result<u64> {
+        match self {
+            Self::Absent => Ok(0),
+            Self::U32 => u32::decode(buf).map(u64::from),
+            Self::U64 => u64::decode(buf),
+        }
+    }
+
+    /// Writes `value` in this width: `TooLarge` when it does not fit.
+    fn encode<B: BufMut>(self, value: u64, buf: &mut B) -> Result<()> {
+        match self {
+            Self::Absent if value == 0 => Ok(()),
+            Self::Absent => Err(Error::TooLarge(Iloc::KIND)),
+            Self::U32 => u32::try_from(value)
+                .map_err(|_| Error::TooLarge(Iloc::KIND))?
+                .encode(buf),
+            Self::U64 => value.encode(buf),
+        }
+    }
+}
+
 impl AtomExt for Iloc {
     type Ext = IlocExt;
 
     const KIND_EXT: FourCC = FourCC::new(b"iloc");
 
     fn decode_body_ext<B: Buf>(buf: &mut B, ext: IlocExt) -> Result<Self> {
+        // Versions 1 and 2 add `index_size` (the low nibble of the second byte,
+        // reserved in version 0) and each item's `construction_method`; version
+        // 2 widens `item_count` and `item_ID` to 32 bits.
+        let indexed = ext.version != IlocVersion::V0;
+        let wide = ext.version == IlocVersion::V2;
         let sizes0 = u8::decode(buf)?;
-        let offset_size = sizes0 >> 4;
-        let length_size = sizes0 & 0x0F;
         let sizes1 = u8::decode(buf)?;
-        let base_offset_size = sizes1 >> 4;
-        let index_size: u8 = if ext.version == IlocVersion::V1 || ext.version == IlocVersion::V2 {
-            sizes1 & 0x0F
+        let offset_size = FieldSize::new(sizes0 >> 4)?;
+        let length_size = FieldSize::new(sizes0 & 0x0F)?;
+        let base_offset_size = FieldSize::new(sizes1 >> 4)?;
+        let index_size = if indexed {
+            FieldSize::new(sizes1 & 0x0F)?
         } else {
-            0
+            FieldSize::Absent
         };
+        let extent_len = index_size.len() + offset_size.len() + length_size.len();
 
-        let item_count = if ext.version == IlocVersion::V0 || ext.version == IlocVersion::V1 {
-            u16::decode(buf)? as usize
-        } else {
+        let item_count = if wide {
             u32::decode(buf)? as usize
+        } else {
+            u16::decode(buf)? as usize
         };
-        let mut item_locations = vec![];
-        for _i in 0..item_count {
-            let item_id = if ext.version == IlocVersion::V0 || ext.version == IlocVersion::V1 {
-                u16::decode(buf)? as u32
-            } else {
+        // An item's record is at least its `item_ID`, `construction_method`,
+        // `data_reference_index`, `base_offset` and `extent_count` (an item may
+        // have no extent): a count the bytes left cannot hold is refused before
+        // the table is allocated.
+        let id_len = if wide { 4 } else { 2 };
+        let method_len = if indexed { 2 } else { 0 };
+        let item_len = id_len + method_len + 2 + base_offset_size.len() + 2;
+        if item_count > buf.remaining() / item_len {
+            return Err(Error::OutOfBounds);
+        }
+        let mut item_locations = Vec::with_capacity(item_count);
+        for _ in 0..item_count {
+            let item_id = if wide {
                 u32::decode(buf)?
+            } else {
+                u16::decode(buf)?.into()
             };
-            let construction_method: u8 =
-                if ext.version == IlocVersion::V1 || ext.version == IlocVersion::V2 {
-                    let construction_method_packed = u16::decode(buf)?;
-                    (construction_method_packed & 0x0f) as u8
-                } else {
-                    0
-                };
+            let construction_method = if indexed {
+                (u16::decode(buf)? & 0x0F) as u8
+            } else {
+                0
+            };
             let data_reference_index = u16::decode(buf)?;
-            let base_offset = match base_offset_size {
-                0 => 0u64,
-                4 => u32::decode(buf)? as u64,
-                8 => u64::decode(buf)?,
-                _ => return Err(Error::Reserved),
-            };
-            let extent_count = u16::decode(buf)?;
-            let mut extents = vec![];
-            for _j in 0..extent_count {
-                let item_reference_index: u64 =
-                    if ext.version == IlocVersion::V1 || ext.version == IlocVersion::V2 {
-                        match index_size {
-                            0 => 0,
-                            4 => u32::decode(buf)? as u64,
-                            8 => u64::decode(buf)?,
-                            _ => return Err(Error::Reserved),
-                        }
-                    } else {
-                        0
-                    };
-                let extent_offset = match offset_size {
-                    0 => 0u64,
-                    4 => u32::decode(buf)? as u64,
-                    8 => u64::decode(buf)?,
-                    _ => return Err(Error::Reserved),
-                };
-                let extent_length = match length_size {
-                    0 => 0u64,
-                    4 => u32::decode(buf)? as u64,
-                    8 => u64::decode(buf)?,
-                    _ => return Err(Error::Reserved),
-                };
+            let base_offset = base_offset_size.decode(buf)?;
+            let extent_count = usize::from(u16::decode(buf)?);
+            // An extent whose fields are all absent costs no bytes: it reads as
+            // index 0, offset 0 and length 0, which is the referenced data from
+            // the item's `base_offset` to its end. One makes the item that
+            // data; more are the same extent again, and would make a few bytes
+            // of the box any number of extents in memory.
+            if extent_len == 0 && extent_count > 1 {
+                return Err(Error::InvalidSize);
+            }
+            // The extent table is refused before it is allocated when the box
+            // cannot hold it.
+            if extent_count * extent_len > buf.remaining() {
+                return Err(Error::OutOfBounds);
+            }
+            let mut extents = Vec::with_capacity(extent_count);
+            for _ in 0..extent_count {
                 extents.push(ItemLocationExtent {
-                    item_reference_index,
-                    offset: extent_offset,
-                    length: extent_length,
+                    item_reference_index: index_size.decode(buf)?,
+                    offset: offset_size.decode(buf)?,
+                    length: length_size.decode(buf)?,
                 });
             }
             item_locations.push(ItemLocation {
@@ -126,12 +183,12 @@ impl AtomExt for Iloc {
             .try_into()
             .map_err(|_| Error::TooLarge(Self::KIND))?;
 
-        let mut base_offset_size = 0u8;
-        let mut offset_size = 4u8;
-        let mut length_size = 4u8;
-        let mut index_size = 0u8;
         let mut needs_version_1 = false;
         let mut needs_version_2 = self.item_locations.len() > u16::MAX as usize;
+        let mut max_base_offset = 0u64;
+        let mut max_index = 0u64;
+        let mut max_offset = 0u64;
+        let mut max_length = 0u64;
 
         for item_location in &self.item_locations {
             if item_location.construction_method > 2 {
@@ -143,32 +200,24 @@ impl AtomExt for Iloc {
 
             needs_version_1 |= item_location.construction_method != 0;
             needs_version_2 |= item_location.item_id > u16::MAX as u32;
-
-            if item_location.base_offset > 0 {
-                if item_location.base_offset > u32::MAX as u64 {
-                    base_offset_size = 8u8;
-                } else if base_offset_size != 8 {
-                    base_offset_size = 4u8;
-                }
-            }
+            max_base_offset = max_base_offset.max(item_location.base_offset);
 
             for extent in &item_location.extents {
-                if extent.item_reference_index > 0 {
-                    needs_version_1 = true;
-                    if extent.item_reference_index > u32::MAX as u64 {
-                        index_size = 8;
-                    } else if index_size != 8 {
-                        index_size = 4;
-                    }
-                }
-                if extent.offset > u32::MAX as u64 {
-                    offset_size = 8;
-                }
-                if extent.length > u32::MAX as u64 {
-                    length_size = 8;
-                }
+                max_index = max_index.max(extent.item_reference_index);
+                max_offset = max_offset.max(extent.offset);
+                max_length = max_length.max(extent.length);
             }
         }
+
+        let base_offset_size = FieldSize::for_max(max_base_offset);
+        let index_size = FieldSize::for_max(max_index);
+        // Offsets and lengths are 4 bytes wide at least: an extent whose fields
+        // were all absent would cost no bytes, and the decoder refuses an item
+        // of more than one such extent.
+        let offset_size = FieldSize::for_max(max_offset).max(FieldSize::U32);
+        let length_size = FieldSize::for_max(max_length).max(FieldSize::U32);
+        // Version 0 has no `index_size`.
+        needs_version_1 |= index_size != FieldSize::Absent;
 
         let version = if needs_version_2 {
             IlocVersion::V2
@@ -178,8 +227,8 @@ impl AtomExt for Iloc {
             IlocVersion::V0
         };
 
-        let size0 = (offset_size << 4) | length_size;
-        let size1 = (base_offset_size << 4) | index_size;
+        let size0 = ((offset_size.len() << 4) | length_size.len()) as u8;
+        let size1 = ((base_offset_size.len() << 4) | index_size.len()) as u8;
         size0.encode(buf)?;
         size1.encode(buf)?;
         if version == IlocVersion::V0 || version == IlocVersion::V1 {
@@ -201,42 +250,14 @@ impl AtomExt for Iloc {
                 (item_location.construction_method as u16).encode(buf)?
             }
             item_location.data_reference_index.encode(buf)?;
-            match base_offset_size {
-                0 => {}
-                4 => u32::try_from(item_location.base_offset)
-                    .map_err(|_| Error::TooLarge(Self::KIND))?
-                    .encode(buf)?,
-                8 => item_location.base_offset.encode(buf)?,
-                _ => unreachable!("iloc base_offset_size must be in [0,4,8]"),
-            }
+            base_offset_size.encode(item_location.base_offset, buf)?;
             u16::try_from(item_location.extents.len())
                 .map_err(|_| Error::TooLarge(Self::KIND))?
                 .encode(buf)?;
             for extent in &item_location.extents {
-                match index_size {
-                    0 => {}
-                    4 => u32::try_from(extent.item_reference_index)
-                        .map_err(|_| Error::TooLarge(Self::KIND))?
-                        .encode(buf)?,
-                    8 => extent.item_reference_index.encode(buf)?,
-                    _ => unreachable!("iloc index_size must be in [0,4,8]"),
-                }
-                match offset_size {
-                    0 => {}
-                    4 => u32::try_from(extent.offset)
-                        .map_err(|_| Error::TooLarge(Self::KIND))?
-                        .encode(buf)?,
-                    8 => extent.offset.encode(buf)?,
-                    _ => unreachable!("iloc offset_size must be in [0,4,8]"),
-                }
-                match length_size {
-                    0 => {}
-                    4 => u32::try_from(extent.length)
-                        .map_err(|_| Error::TooLarge(Self::KIND))?
-                        .encode(buf)?,
-                    8 => extent.length.encode(buf)?,
-                    _ => unreachable!("iloc length_size must be in [0,4,8]"),
-                }
+                index_size.encode(extent.item_reference_index, buf)?;
+                offset_size.encode(extent.offset, buf)?;
+                length_size.encode(extent.length, buf)?;
             }
         }
         Ok(IlocExt { version })
